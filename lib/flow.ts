@@ -1,0 +1,138 @@
+import {DatabaseSync} from 'node:sqlite';
+import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
+import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 'node:crypto';
+import {today,valid,parse,offset} from './schedule.ts';
+import {addressPrompt,editAddress,type Address} from './address.ts';
+const dir='.data';
+mkdirSync(dir,{recursive:true,mode:0o700});
+const keyPath=dir+'/local.key';
+try {writeFileSync(keyPath,randomBytes(32),{flag:'wx',mode:0o600})} catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e}
+const secret=readFileSync(keyPath);
+function seal(s:string){const iv=randomBytes(12), c=createCipheriv('aes-256-gcm',secret,iv);return Buffer.concat([iv,c.update(s,'utf8'),c.final(),c.getAuthTag()]).toString('base64')}
+function open(s:string){const b=Buffer.from(s,'base64'),c=createDecipheriv('aes-256-gcm',secret,b.subarray(0,12));c.setAuthTag(b.subarray(-16));return Buffer.concat([c.update(b.subarray(12,-16)),c.final()]).toString()}
+const db=new DatabaseSync(dir+'/rescue.sqlite');
+db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
+CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,tenant TEXT,ndr TEXT,awb TEXT,credential TEXT,state TEXT,date TEXT,slot TEXT,action TEXT, UNIQUE(tenant,ndr));
+CREATE TABLE IF NOT EXISTS msgs(seq INTEGER PRIMARY KEY,id TEXT,role TEXT,text TEXT);
+CREATE TABLE IF NOT EXISTS addresses(id TEXT PRIMARY KEY,draft TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS limits(tenant TEXT PRIMARY KEY,next INTEGER);`);
+type Chat={id:string,awb:string,credential:string,state:string,date:string,slot:string,action:string};
+const get=(id:string)=>db.prepare('SELECT * FROM chats WHERE id=?').get(id) as Chat|undefined;
+const msg=(id:string,role:string,t:string)=>db.prepare('INSERT INTO msgs(id,role,text) VALUES(?,?,?)').run(id,role,t);
+const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
+const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
+export async function tms(key:string,path:string,body?:object,action?:string){
+ for(let i=0;i<5;i++){
+  const now=Date.now();
+  const row=db.prepare('INSERT INTO limits VALUES(?,?) ON CONFLICT(tenant) DO UPDATE SET next=max(next,?)+2100 RETURNING next').get(hash(key),now+2100,now);
+  await wait(Math.max(0,Number(row!.next)-2100-now));
+  let r:Response;
+  try{r=await fetch('https://d2fx6o52qv8n2b.cloudfront.net'+path,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+key,'Content-Type':'application/json',...(action?{'Idempotency-Key':action}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(10000),cache:'no-store'})}
+  catch{await wait(300*2**i);continue}
+  if(r.ok)return await r.json();
+  if(r.status!==429 && r.status<500)throw new Error('TMS rejected request ('+r.status+')');
+  await wait(Math.max(300*2**i+Math.random()*200,(Number(r.headers.get('Retry-After'))||0)*1000));
+ }
+ throw new Error('TMS temporarily unavailable');
+}
+export async function start(awb:string,key:string){
+ if(!awb||!key||awb.length>100||key.length>500)throw new Error('Shipment and sandbox key required');
+ const tenant=hash(key);
+ const existing=db.prepare('SELECT id FROM chats WHERE tenant=? AND awb=?').get(tenant,awb);
+ if(existing)return String(existing.id);
+ const page=await tms(key,'/v1/ndr?status=open&awb='+encodeURIComponent(awb));
+ const n=page.data?.find((v:{awb:string})=>v.awb===awb);
+ if(!n)throw new Error('Open NDR not found');
+ if(!['CUSTOMER_NOT_REACHABLE','FUTURE_DELIVERY_REQUESTED','ADDRESS_ISSUE'].includes(n.reason_code))throw new Error('Select an address-issue, unreachable or future-delivery shipment');
+ const id=randomUUID();
+ const inserted=db.prepare("INSERT OR IGNORE INTO chats VALUES(?,?,?,?,?,'collect','','','')").run(id,tenant,n.ndr_id,awb,seal(key));
+ if(!inserted.changes)return String(db.prepare('SELECT id FROM chats WHERE tenant=? AND ndr=?').get(tenant,n.ndr_id)!.id);
+ if(n.reason_code==='ADDRESS_ISSUE'){
+  const draft:Address={line1:'',landmark:'',pincode:'',city:n.address?.city||''};
+  db.prepare('INSERT INTO addresses VALUES(?,?)').run(id,seal(JSON.stringify(draft)));
+  msg(id,'agent','The courier reported an address issue. Please share your corrected flat or house number and street, a nearby landmark, and your six-digit pincode.');
+  return id;
+ }
+ msg(id,'agent',(n.reason_code==='CUSTOMER_NOT_REACHABLE'?'We missed you on our delivery attempt.':'You requested another delivery attempt.')+' What day and slot work for you?');
+ return id;
+}
+export function view(id:string){
+ const c=get(id);if(!c)throw new Error('Conversation not found');
+ const row=db.prepare('SELECT draft FROM addresses WHERE id=?').get(id);
+ const address=row?JSON.parse(open(String(row.draft))):undefined;
+ const messages=db.prepare('SELECT role,text FROM msgs WHERE id=? ORDER BY seq').all(id).map(m=>({role:String(m.role),text:String(m.text).startsWith('enc:')?open(String(m.text).slice(4)):m.text}));
+ return {address,conversation_id:id,state:c.state,awb:c.awb,date:c.date,slot:c.slot,messages,dates:[0,1,2,3].map(n=>offset(today(),n)).filter(d=>valid(d))};
+}
+export async function message(id:string,text:string){
+ const c=get(id); if(!c)throw new Error('Conversation not found');
+ if(!text.trim()||text.length>500)throw new Error('Use a short message');
+ const addr=db.prepare('SELECT draft FROM addresses WHERE id=?').get(id);
+ if(addr)return addressTurn(c,text,String(addr.draft));
+ const reply=(t:string)=>{msg(id,'agent',t);return {messages:[{text:t}]}};
+ if(c.state==='done')return {messages:[{text:'Your confirmed re-attempt is already scheduled for '+c.date+' '+c.slot+'.'}]};
+ const confirm=/^(yes|confirm|yes[, ]+confirm|yes[, ]+correct)[.! ]*$/i.test(text.trim());
+ const proposal=parse(text,c);
+ // Store only recognized scheduling details. Free text may contain personal information.
+ msg(id,'customer',confirm?'Confirm':proposal?[proposal.date,proposal.slot].filter(Boolean).join(' '):'[Other message]');
+ if(c.state==='pending'||(confirm&&c.state==='confirm')){
+  if(c.state!=='pending'&&!valid(c.date)){db.prepare("UPDATE chats SET state='collect',date='' WHERE id=?").run(id);return reply('That date is no longer available. Please select another day.')}
+  const action=c.state==='pending'?c.action:randomUUID();
+  db.prepare("UPDATE chats SET state='pending',action=? WHERE id=?").run(action,id);
+  const path='/v1/shipments/'+encodeURIComponent(c.awb),key=open(c.credential);
+  try{
+   await tms(key,path+'/reattempt',{date:c.date,slot:c.slot,note:'Customer confirmed via chat'},action);
+   const shipment=await tms(key,path);
+   if(shipment.next_attempt?.date!==c.date||shipment.next_attempt?.slot!==c.slot)throw new Error('Awaiting verification');
+  }catch{return reply('Your booking is pending verification. Send “check” to retry verification.')}
+  if(db.prepare("UPDATE chats SET state='done' WHERE id=? AND state='pending'").run(id).changes)return reply('Confirmed. Your delivery re-attempt is scheduled for '+c.date+' in the '+c.slot+'.');
+  return {messages:[{text:'Your re-attempt has already been confirmed.'}]};
+ }
+ if(!proposal)return reply('Please give a day and slot, for example “tomorrow afternoon”, or use the date buttons. To accept the current proposal, type “confirm”.');
+ if(proposal.date&&!valid(proposal.date)){
+  db.prepare("UPDATE chats SET state='collect',date='',slot=? WHERE id=?").run(proposal.slot,id);
+  return reply('Please choose today or one of the next three days, excluding Sundays.');
+ }
+ const {date,slot}=proposal,ready=Boolean(date&&slot);
+ db.prepare('UPDATE chats SET state=?,date=?,slot=? WHERE id=?').run(ready?'confirm':'collect',date,slot,id);
+ return reply(ready?'Schedule delivery for '+date+' in the '+slot+'? Reply “confirm” or choose another slot.':date?'Which slot: morning, afternoon or evening?':'Which delivery date works for you?');
+}
+
+async function addressTurn(c:Chat,text:string,stored:string){
+ const draft:Address=JSON.parse(open(stored));
+ const key=open(c.credential),path='/v1/shipments/'+encodeURIComponent(c.awb);
+ const reply=(text:string)=>{msg(c.id,'agent','enc:'+seal(text));return {messages:[{text}]}};
+ if(c.state==='done')return {messages:[{text:'Your corrected address is already saved.'}]};
+ msg(c.id,'customer','enc:'+seal(text));
+ const confirms=/^(?:yes|confirm(?: address)?|yes,? correct)[!. ]*$/i.test(text.trim());
+ if(c.state==='pending'||(confirms&&c.state==='confirm')){
+  const action=c.state==='pending'?c.action:randomUUID();
+  db.prepare("UPDATE chats SET state='pending',action=? WHERE id=?").run(action,c.id);
+  try{
+   await tms(key,path+'/address',draft,action);
+   const shipment=await tms(key,path);
+   if(!Object.entries(draft).every(([field,value])=>shipment.address?.[field]===value))throw new Error('Verification pending');
+  }catch{return reply('Your address update is pending verification. Send “check” to retry.')}
+  db.prepare("UPDATE chats SET state='done' WHERE id=?").run(c.id);
+  return reply('Your corrected delivery address has been verified in the transport system.');
+ }
+ if(confirms)return reply('Please complete and review the address before confirming.');
+ const retry=/^(?:check|retry)$/i.test(text.trim());
+ const next=retry?draft:editAddress(draft,text);
+ if(!next){
+  db.prepare("UPDATE chats SET state='collect' WHERE id=?").run(c.id);
+  return reply('Please enter a house number and street, or label your change, for example “Landmark: library”. Send “check” to review the current details.');
+ }
+ const version=seal(JSON.stringify(next));
+ db.prepare('UPDATE addresses SET draft=? WHERE id=?').run(version,c.id);
+ db.prepare("UPDATE chats SET state='collect' WHERE id=?").run(c.id);
+ const missing=addressPrompt(next);
+ if(missing)return reply(missing);
+ let pin;
+ try{pin=await tms(key,'/v1/pincodes/'+next.pincode)}
+ catch{return reply('The pincode check is temporarily unavailable. Your draft is saved. Send “check” to retry.')}
+ const current=db.prepare('SELECT draft FROM addresses WHERE id=?').get(c.id);
+ if(current?.draft!==version)return {messages:[{text:'The address changed during verification. Please review the latest details.'}]};
+ if(pin.serviceable!==true)return reply('The courier cannot serve this pincode. Please provide a serviceable delivery address and pincode.');
+ db.prepare("UPDATE chats SET state='confirm' WHERE id=?").run(c.id);
+ return reply('Please confirm this corrected address:\n'+next.line1+'\nLandmark: '+next.landmark+'\n'+next.city+' · '+next.pincode+'\nReply “confirm” to update the shipment, or send a correction.');
+}
