@@ -1,6 +1,6 @@
 import {DatabaseSync} from 'node:sqlite';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
-import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash} from 'node:crypto';
+import {randomBytes,randomUUID,createCipheriv,createDecipheriv,createHash,createHmac} from 'node:crypto';
 import {today,valid,parse,offset} from './schedule.ts';
 import {addressPrompt,editAddress,type Address} from './address.ts';
 const dir='.data';
@@ -15,10 +15,25 @@ db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
 CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY,tenant TEXT,ndr TEXT,awb TEXT,credential TEXT,state TEXT,date TEXT,slot TEXT,action TEXT, UNIQUE(tenant,ndr));
 CREATE TABLE IF NOT EXISTS msgs(seq INTEGER PRIMARY KEY,id TEXT,role TEXT,text TEXT);
 CREATE TABLE IF NOT EXISTS addresses(id TEXT PRIMARY KEY,draft TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sent_reminders(id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS contacts(id TEXT PRIMARY KEY, recipient TEXT);
+CREATE TABLE IF NOT EXISTS stops(id TEXT PRIMARY KEY, operation TEXT NOT NULL, synced INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS limits(tenant TEXT PRIMARY KEY,next INTEGER);`);
 type Chat={id:string,awb:string,credential:string,state:string,date:string,slot:string,action:string};
 const get=(id:string)=>db.prepare('SELECT * FROM chats WHERE id=?').get(id) as Chat|undefined;
-const msg=(id:string,role:string,t:string)=>db.prepare('INSERT INTO msgs(id,role,text) VALUES(?,?,?)').run(id,role,t);
+export function mayContact(id:string){
+ return Boolean(get(id)) && !db.prepare(`SELECT 1 FROM stops WHERE id=? OR id IN
+ (SELECT a.id FROM contacts a JOIN contacts b ON a.recipient=b.recipient WHERE b.id=?) LIMIT 1`).get(id,id);
+}
+const msg=(id:string,role:string,t:string)=>mayContact(id)&&db.prepare('INSERT INTO msgs(id,role,text) VALUES(?,?,?)').run(id,role,t);
+// Used by reminder delivery; scheduling idle conversations is a later milestone.
+export function deliverReminder(id:string){
+ const c=get(id);
+ if(!c||!['collect','confirm'].includes(c.state)||!mayContact(id))return false;
+ if(!db.prepare('INSERT OR IGNORE INTO sent_reminders VALUES(?)').run(id).changes)return false;
+ msg(id,'agent','Do you still need help with this delivery?');
+ return true;
+}
 const hash=(s:string)=>createHash('sha256').update(s).digest('hex');
 const wait=(ms:number)=>new Promise(resolve=>setTimeout(resolve,ms));
 export async function tms(key:string,path:string,body?:object,action?:string){
@@ -39,14 +54,19 @@ export async function start(awb:string,key:string){
  if(!awb||!key||awb.length>100||key.length>500)throw new Error('Shipment and sandbox key required');
  const tenant=hash(key);
  const existing=db.prepare('SELECT id FROM chats WHERE tenant=? AND awb=?').get(tenant,awb);
- if(existing)return String(existing.id);
+ if(existing&&db.prepare('SELECT id FROM contacts WHERE id=?').get(existing.id))return String(existing.id);
  const page=await tms(key,'/v1/ndr?status=open&awb='+encodeURIComponent(awb));
  const n=page.data?.find((v:{awb:string})=>v.awb===awb);
+ if(existing){
+  if(n)trackContact(String(existing.id),tenant,n.customer?.phone,awb);
+  return String(existing.id);
+ }
  if(!n)throw new Error('Open NDR not found');
  if(!['CUSTOMER_NOT_REACHABLE','FUTURE_DELIVERY_REQUESTED','ADDRESS_ISSUE'].includes(n.reason_code))throw new Error('Select an address-issue, unreachable or future-delivery shipment');
  const id=randomUUID();
  const inserted=db.prepare("INSERT OR IGNORE INTO chats VALUES(?,?,?,?,?,'collect','','','')").run(id,tenant,n.ndr_id,awb,seal(key));
  if(!inserted.changes)return String(db.prepare('SELECT id FROM chats WHERE tenant=? AND ndr=?').get(tenant,n.ndr_id)!.id);
+ trackContact(id,tenant,n.customer?.phone,awb);
  if(n.reason_code==='ADDRESS_ISSUE'){
   const draft:Address={line1:'',landmark:'',pincode:'',city:n.address?.city||''};
   db.prepare('INSERT INTO addresses VALUES(?,?)').run(id,seal(JSON.stringify(draft)));
@@ -56,16 +76,45 @@ export async function start(awb:string,key:string){
  msg(id,'agent',(n.reason_code==='CUSTOMER_NOT_REACHABLE'?'We missed you on our delivery attempt.':'You requested another delivery attempt.')+' What day and slot work for you?');
  return id;
 }
+function trackContact(id:string,tenant:string,phone:unknown,awb:string){
+ const identity=String(phone||'').replace(/[^0-9]/g,'').slice(-10)||awb;
+ const recipient=createHmac('sha256',secret).update(tenant+':'+identity).digest('hex');
+ db.prepare('INSERT OR IGNORE INTO contacts VALUES(?,?)').run(id,recipient);
+}
 export function view(id:string){
  const c=get(id);if(!c)throw new Error('Conversation not found');
  const row=db.prepare('SELECT draft FROM addresses WHERE id=?').get(id);
  const address=row?JSON.parse(open(String(row.draft))):undefined;
  const messages=db.prepare('SELECT role,text FROM msgs WHERE id=? ORDER BY seq').all(id).map(m=>({role:String(m.role),text:String(m.text).startsWith('enc:')?open(String(m.text).slice(4)):m.text}));
- return {address,conversation_id:id,state:c.state,awb:c.awb,date:c.date,slot:c.slot,messages,dates:[0,1,2,3].map(n=>offset(today(),n)).filter(d=>valid(d))};
+ return {address,conversation_id:id,state:mayContact(id)?c.state:'opted_out',awb:c.awb,date:c.date,slot:c.slot,messages,dates:[0,1,2,3].map(n=>offset(today(),n)).filter(d=>valid(d))};
 }
 export async function message(id:string,text:string){
  const c=get(id); if(!c)throw new Error('Conversation not found');
  if(!text.trim()||text.length>500)throw new Error('Use a short message');
+ const silent={messages:[] as {text:string}[]};
+ const stopped=/^(?:stop|unsubscribe|stop (?:messaging|contacting) me)[.!\s]*$/i.test(text.trim());
+ if(stopped||!mayContact(id)){
+  const first=stopped&&mayContact(id);
+  if(first){
+   msg(id,'customer','STOP');
+   db.prepare('INSERT INTO stops(id,operation) VALUES(?,?)').run(id,randomUUID());
+  }
+  const stop=db.prepare('SELECT operation,synced FROM stops WHERE id=?').get(id);
+  if(stop&&!stop.synced){
+   await tms(open(c.credential),'/v1/shipments/'+encodeURIComponent(c.awb)+'/opt-out',{},String(stop.operation));
+   const ack='You are opted out. You will receive no further delivery messages or reminders.';
+   if(db.prepare('UPDATE stops SET synced=1 WHERE id=? AND synced=0').run(id).changes){
+    db.prepare("INSERT INTO msgs(id,role,text) VALUES(?,'agent',?)").run(id,ack);
+    return {messages:[{text:ack}]};
+   }
+  }
+  return silent;
+ }
+ const result=await activeTurn(c,text);
+ return mayContact(id)?result:silent;
+}
+async function activeTurn(c:Chat,text:string){
+ const id=c.id;
  const addr=db.prepare('SELECT draft FROM addresses WHERE id=?').get(id);
  if(addr)return addressTurn(c,text,String(addr.draft));
  const reply=(t:string)=>{msg(id,'agent',t);return {messages:[{text:t}]}};

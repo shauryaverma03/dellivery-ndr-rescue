@@ -5,7 +5,7 @@ export function begin(evaluation:boolean){return async(req:Request)=>{
  if(evaluation&&process.env.ENABLE_EVAL!=='true')return new Response(null,{status:404});
  try{const b=evaluation?await req.json():{};
  const id=await start(evaluation?b.awb:new URL(req.url).searchParams.get('flow')==='address'?process.env.ADDRESS_AWB:process.env.DEMO_AWB,evaluation?b.tms_api_key:process.env.TMS_API_KEY);
- const data=view(id);return Response.json(evaluation?{conversation_id:id,messages:data.messages.filter(m=>m.role==='agent').slice(0,1).map(m=>({text:m.text}))}:data);
+ const data=view(id);return Response.json(evaluation?{conversation_id:id,messages:data.state==='opted_out'?[]:data.messages.filter(m=>m.role==='agent').slice(0,1).map(m=>({text:m.text}))}:data);
  }catch(e){return fail(e)}
 }}
 export function turn(evaluation:boolean){return async(req:Request,ctx:Context)=>{
