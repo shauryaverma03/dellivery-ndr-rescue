@@ -62,11 +62,21 @@ export async function start(awb:string,key:string){
   return String(existing.id);
  }
  if(!n)throw new Error('Open NDR not found');
- if(!['CUSTOMER_NOT_REACHABLE','FUTURE_DELIVERY_REQUESTED','ADDRESS_ISSUE'].includes(n.reason_code))throw new Error('Select an address-issue, unreachable or future-delivery shipment');
+ if(!['CUSTOMER_NOT_REACHABLE','FUTURE_DELIVERY_REQUESTED','ADDRESS_ISSUE','CUSTOMER_REFUSED','COD_NOT_READY'].includes(n.reason_code))throw new Error('Select an address-issue, unreachable or future-delivery shipment');
  const id=randomUUID();
  const inserted=db.prepare("INSERT OR IGNORE INTO chats VALUES(?,?,?,?,?,'collect','','','')").run(id,tenant,n.ndr_id,awb,seal(key));
  if(!inserted.changes)return String(db.prepare('SELECT id FROM chats WHERE tenant=? AND ndr=?').get(tenant,n.ndr_id)!.id);
  trackContact(id,tenant,n.customer?.phone,awb);
+ if(n.reason_code==='COD_NOT_READY'){
+  db.prepare("UPDATE chats SET state='prepaid_offer' WHERE id=?").run(id);
+  msg(id,'agent','The courier reported that cash was unavailable. Would you like to switch to online payment? You can also keep cash on delivery.');
+  return id;
+ }
+ if(n.reason_code==='CUSTOMER_REFUSED'){
+  db.prepare("UPDATE chats SET state='return_offer' WHERE id=?").run(id);
+  msg(id,'agent','The courier recorded a refusal. If you or someone in your household wants this parcel, choose “Keep shipment”. Otherwise, choose “Request return” and I’ll ask you to confirm.');
+  return id;
+ }
  if(n.reason_code==='ADDRESS_ISSUE'){
   const draft:Address={line1:'',landmark:'',pincode:'',city:n.address?.city||''};
   db.prepare('INSERT INTO addresses VALUES(?,?)').run(id,seal(JSON.stringify(draft)));
@@ -115,6 +125,15 @@ export async function message(id:string,text:string){
 }
 async function activeTurn(c:Chat,text:string){
  const id=c.id;
+ const normalized=text.trim().toLowerCase().replace(/[’]/g,"'").replace(/[.!]+$/,'');
+ const requestingReturn=/^(request return|return (it|this parcel)|cancel (it|my order)|i (never ordered this|didn't order this)([.,] cancel it)?|i don't want it anymore,? return it)$/.test(normalized);
+ if(c.state.startsWith('return_')||(requestingReturn&&['collect','confirm'].includes(c.state))){
+  return returnTurn(c,normalized,requestingReturn);
+ }
+ const requestsPrepaid=/^(?:switch to prepaid|pay online|(?:i did not have cash[.] )?can i pay online(?: instead)?[?]?|send me a (?:upi|payment) link(?:, i will pay now)?)$/.test(normalized);
+ if(c.state.startsWith('prepaid_')||(requestsPrepaid&&['collect','confirm'].includes(c.state))){
+  return prepaidTurn(c,normalized,requestsPrepaid);
+ }
  const addr=db.prepare('SELECT draft FROM addresses WHERE id=?').get(id);
  if(addr)return addressTurn(c,text,String(addr.draft));
  const reply=(t:string)=>{msg(id,'agent',t);return {messages:[{text:t}]}};
@@ -184,4 +203,64 @@ async function addressTurn(c:Chat,text:string,stored:string){
  if(pin.serviceable!==true)return reply('The courier cannot serve this pincode. Please provide a serviceable delivery address and pincode.');
  db.prepare("UPDATE chats SET state='confirm' WHERE id=?").run(c.id);
  return reply('Please confirm this corrected address:\n'+next.line1+'\nLandmark: '+next.landmark+'\n'+next.city+' · '+next.pincode+'\nReply “confirm” to update the shipment, or send a correction.');
+}
+
+async function returnTurn(c:Chat,input:string,requestingReturn:boolean){
+ const reply=(text:string)=>{msg(c.id,'agent',text);return {messages:[{text}]}};
+ if(c.state==='return_done')return {messages:[{text:'The shipment is already marked for return.'}]};
+ const keep=/^(keep shipment|keep it|i want the parcel|no|do not return it|don't return it)$/.test(input);
+ const confirm=/^(confirm return|confirm|yes|yes,? correct)$/.test(input);
+ msg(c.id,'customer',keep?'Keep shipment':requestingReturn?'Request return':confirm?'Confirm':'[Other message]');
+ if(c.state!=='return_pending'&&keep){
+  db.prepare("UPDATE chats SET state='collect',date='',slot='',action='' WHERE id=?").run(c.id);
+  const address=db.prepare('SELECT id FROM addresses WHERE id=?').get(c.id);
+  return reply('Your parcel is still active. '+(address?'Please review your address details again.':'What delivery day and slot work for you?'));
+ }
+ if(c.state==='return_pending'||(c.state==='return_review'&&confirm)){
+  const action=c.state==='return_pending'?c.action:randomUUID();
+  db.prepare("UPDATE chats SET state='return_pending',action=? WHERE id=?").run(action,c.id);
+  const path='/v1/shipments/'+encodeURIComponent(c.awb);
+  try{
+   const key=open(c.credential);
+   await tms(key,path+'/rto',{reason:'Customer confirmed return in chat'},action);
+   const shipment=await tms(key,path);
+   if(!/RTO|RETURN/i.test(shipment.status))throw new Error('Awaiting return verification');
+  }catch{return reply('Your return request is awaiting verification. Send “check” to retry.')}
+  db.prepare("UPDATE chats SET state='return_done' WHERE id=?").run(c.id);
+  return reply('Thank you for confirming. The shipment is marked for return to the sender.');
+ }
+ if(requestingReturn){
+  db.prepare("UPDATE chats SET state='return_review' WHERE id=?").run(c.id);
+  return reply('Return this parcel to the sender? Choose “Confirm return” to proceed or “Keep shipment” to continue delivery.');
+ }
+ return reply(c.state==='return_review'?'Please choose “Confirm return” or “Keep shipment”.':'Would you like to keep this shipment or request a return?');
+}
+
+async function prepaidTurn(c:Chat,input:string,requested:boolean){
+ const reply=(text:string)=>{msg(c.id,'agent',text);return {messages:[{text}]}};
+ if(c.state==='prepaid_done')return {messages:[{text:'Your shipment is already set to prepaid.'}]};
+ const confirm=/^(?:confirm prepaid|confirm|yes|yes,? correct)$/.test(input);
+ const decline=/^(?:no|no thanks|keep cod|keep cash on delivery|pay cash)$/.test(input);
+ msg(c.id,'customer',decline?'Keep COD':requested?'Pay online':confirm?'Confirm':'[Other message]');
+ if(c.state==='prepaid_pending'||(c.state==='prepaid_review'&&confirm)){
+  const operation=c.state==='prepaid_pending'?c.action:randomUUID();
+  db.prepare("UPDATE chats SET state='prepaid_pending',action=? WHERE id=?").run(operation,c.id);
+  const path='/v1/shipments/'+encodeURIComponent(c.awb), key=open(c.credential);
+  try{
+   await tms(key,path+'/payment-mode',{mode:'prepaid'},operation);
+   const shipment=await tms(key,path);
+   if(String(shipment.payment_mode).toUpperCase()!=='PREPAID')throw new Error('Verification pending');
+  }catch{return reply('The payment-mode change is awaiting verification. Send “check” to retry.')}
+  db.prepare("UPDATE chats SET state='prepaid_done' WHERE id=?").run(c.id);
+  return reply('Your shipment is set to prepaid. The delivery system sends the payment link. Use that link to complete payment.');
+ }
+ if(decline){
+  db.prepare("UPDATE chats SET state='collect',action='',date='',slot='' WHERE id=?").run(c.id);
+  return reply('Cash on delivery is unchanged. You can request another attempt or ask to pay online later.');
+ }
+ if(requested||(c.state==='prepaid_offer'&&confirm)){
+  db.prepare("UPDATE chats SET state='prepaid_review' WHERE id=?").run(c.id);
+  return reply('Switch this shipment from cash on delivery to prepaid and have the delivery system send a payment link? Choose “Confirm prepaid” or “Keep COD”.');
+ }
+ return reply(c.state==='prepaid_review'?'Please confirm the switch to prepaid or choose “Keep COD”.':'Would you like to pay online or keep cash on delivery?');
 }

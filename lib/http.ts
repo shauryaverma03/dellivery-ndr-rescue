@@ -4,7 +4,9 @@ function fail(e:unknown){return Response.json({error:e instanceof Error?e.messag
 export function begin(evaluation:boolean){return async(req:Request)=>{
  if(evaluation&&process.env.ENABLE_EVAL!=='true')return new Response(null,{status:404});
  try{const b=evaluation?await req.json():{};
- const id=await start(evaluation?b.awb:new URL(req.url).searchParams.get('flow')==='address'?process.env.ADDRESS_AWB:process.env.DEMO_AWB,evaluation?b.tms_api_key:process.env.TMS_API_KEY);
+ const demoShipments:Record<string,string|undefined>={address:process.env.ADDRESS_AWB,return:process.env.RETURN_AWB,prepaid:process.env.PREPAID_AWB,reschedule:process.env.DEMO_AWB};
+ const demoFlow=new URL(req.url).searchParams.get('flow')||'reschedule';
+ const id=await start(evaluation?b.awb:demoShipments[demoFlow],evaluation?b.tms_api_key:process.env.TMS_API_KEY);
  const data=view(id);return Response.json(evaluation?{conversation_id:id,messages:data.state==='opted_out'?[]:data.messages.filter(m=>m.role==='agent').slice(0,1).map(m=>({text:m.text}))}:data);
  }catch(e){return fail(e)}
 }}

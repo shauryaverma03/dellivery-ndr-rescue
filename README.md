@@ -22,3 +22,7 @@ Use the Update address action on the homepage to open the English address flow. 
 This milestone supports rescheduling and address correction in English. Multilingual interpretation, other NDR outcomes, scheduled reminders and the operations console are future milestones.
 
 The homepage launcher opens delivery assistance. STOP persists a tenant-scoped opt-out before syncing the shipment to TMS. After one acknowledgement, later turns and reminder delivery are suppressed. Automatic reminder scheduling is still pending.
+
+For the English refusal flow, configure RETURN_AWB with an open CUSTOMER_REFUSED sandbox shipment and open /?flow=return. Request return opens a confirmation step. Keep shipment withdraws the proposal. Confirm return writes to TMS with a persistent idempotency key. STOP continues to opt the customer out.
+
+Open /?flow=prepaid with PREPAID_AWB set to an open COD_NOT_READY shipment. Pay online presents the proposed switch; Keep COD withdraws it. Confirm prepaid submits the payment-mode change with a stable idempotency key. The transport system owns link delivery. This app verifies payment mode, not settlement.
