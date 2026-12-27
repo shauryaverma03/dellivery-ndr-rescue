@@ -88,7 +88,7 @@ export default function Page(){
             <form onSubmit={e=>{e.preventDefault();if(draft.trim())send(draft.trim())}}><input aria-label="Your message" placeholder="Message the delivery desk…" value={draft} maxLength={500} onChange={e=>setDraft(e.target.value)}/><button className="primary" disabled={busy||!draft.trim()}>Send</button></form>
           </>}
           {state==='opted_out'&&<strong className="success">Delivery messages turned off</strong>}
-          {done&&<strong className="success">✓ {state==='prepaid_done'?'Payment mode: prepaid':state==='return_done'?'Return confirmed':addr?'Address updated':'Reschedule confirmed'}</strong>}
+          {done&&<strong className="success">✓ {state==='prepaid_done'?'Payment link sent':state==='return_done'?'Return confirmed':addr?'Address updated':'Reschedule confirmed'}</strong>}
         </div>
       </section>
     </dialog>

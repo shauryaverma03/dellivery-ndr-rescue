@@ -54,3 +54,28 @@ test('STOP blocks rescheduling, reminders and other chats for this tenant and re
   assert.equal(writes.length,1);assert.ok(writes[0].endsWith('/opt-out'));
  }finally{globalThis.fetch=original}
 });
+
+test('prepaid requires confirmation and retries a lost payment-mode response with one key',async()=>{
+ const {start,message,view}=await import('../lib/flow.ts');
+ const original=globalThis.fetch, keys:string[]=[];
+ globalThis.fetch=async(url,options)=>{
+  if(String(url).includes('/ndr?'))return Response.json({data:[{awb:'cod',ndr_id:'cod-1',reason_code:'COD_NOT_READY'}]});
+  if(options?.method==='POST'){
+   assert.ok(String(url).endsWith('/payment-mode'));
+   assert.deepEqual(JSON.parse(String(options.body)),{mode:'prepaid'});
+   keys.push(new Headers(options.headers).get('Idempotency-Key')!);
+   if(keys.length===1)throw Error('Lost acknowledgement');
+   return Response.json({ok:true});
+  }
+  return Response.json({payment_mode:'PREPAID_PENDING',timeline:[{event:'PAYMENT_LINK_SENT'}]});
+ };
+ try{
+  const id=await start('cod','prepaid-test');
+  await message(id,'Yes');assert.equal(view(id).state,'prepaid_review');
+  await message(id,'Keep COD');await message(id,'confirm');assert.equal(keys.length,0);
+  await message(id,'Send me a UPI link, I will pay now');assert.equal(keys.length,0);
+  await message(id,'Yes, correct');await message(id,'Confirm prepaid');
+  assert.equal(view(id).state,'prepaid_done');assert.equal(keys.length,2);
+  assert.ok(keys[0]);assert.equal(keys[0],keys[1]);
+ }finally{globalThis.fetch=original}
+});

@@ -238,7 +238,7 @@ async function returnTurn(c:Chat,input:string,requestingReturn:boolean){
 
 async function prepaidTurn(c:Chat,input:string,requested:boolean){
  const reply=(text:string)=>{msg(c.id,'agent',text);return {messages:[{text}]}};
- if(c.state==='prepaid_done')return {messages:[{text:'Your shipment is already set to prepaid.'}]};
+ if(c.state==='prepaid_done')return {messages:[{text:'The payment link has already been sent for this shipment.'}]};
  const confirm=/^(?:confirm prepaid|confirm|yes|yes,? correct)$/.test(input);
  const decline=/^(?:no|no thanks|keep cod|keep cash on delivery|pay cash)$/.test(input);
  msg(c.id,'customer',decline?'Keep COD':requested?'Pay online':confirm?'Confirm':'[Other message]');
@@ -249,10 +249,11 @@ async function prepaidTurn(c:Chat,input:string,requested:boolean){
   try{
    await tms(key,path+'/payment-mode',{mode:'prepaid'},operation);
    const shipment=await tms(key,path);
-   if(String(shipment.payment_mode).toUpperCase()!=='PREPAID')throw new Error('Verification pending');
+   const linkSent=shipment.timeline?.some((entry:{event:string})=>entry.event==='PAYMENT_LINK_SENT');
+   if(!linkSent||!['PREPAID_PENDING','PREPAID'].includes(String(shipment.payment_mode).toUpperCase()))throw new Error('Verification pending');
   }catch{return reply('The payment-mode change is awaiting verification. Send “check” to retry.')}
   db.prepare("UPDATE chats SET state='prepaid_done' WHERE id=?").run(c.id);
-  return reply('Your shipment is set to prepaid. The delivery system sends the payment link. Use that link to complete payment.');
+  return reply('The delivery system has sent your payment link. Use it to complete payment.');
  }
  if(decline){
   db.prepare("UPDATE chats SET state='collect',action='',date='',slot='' WHERE id=?").run(c.id);
