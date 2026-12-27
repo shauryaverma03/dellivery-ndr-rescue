@@ -1,0 +1,18 @@
+services:
+  web:
+    build: .
+    restart: unless-stopped
+    env_file: .env.local
+    volumes:
+      - ./.data:/app/.data
+  proxy:
+    image: caddy:2
+    restart: unless-stopped
+    command: ["caddy", "reverse-proxy", "--from", "${PUBLIC_HOST:?Set PUBLIC_HOST}", "--to", "web:3000"]
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - certificates:/data
+volumes:
+  certificates:

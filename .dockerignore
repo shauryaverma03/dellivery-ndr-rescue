@@ -1,0 +1,17 @@
+node_modules/
+.next/
+.data/
+.env*
+!.env.example
+*.tsbuildinfo
+.DS_Store
+*.sqlite*
+*.db
+*.key
+*.pem
+.private-backup/
+ndr_events.jsonl
+sample_conversations.jsonl
+*dellivery_pack*
+
+.git

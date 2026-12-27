@@ -29,7 +29,7 @@ test('only confirm writes; lost successful response reuses key; duplicate confir
  const id=await start('demo','test');
  await message(id,date+' morning');await message(id,'evening');assert.equal(keys.length,0);
  await message(id,'confirm');await message(id,'confirm');
- assert.equal(keys.length,2);assert.ok(keys[0]);assert.equal(keys[0],keys[1]);assert.equal(view(id).state,'done');
+ assert.equal(keys.length,2);assert.ok(keys[0]);assert.equal(keys[0],keys[1]);assert.equal((await view(id)).state,'done');
  }finally{globalThis.fetch=original;process.chdir(cwd)}
 });
 
@@ -46,11 +46,11 @@ test('STOP blocks rescheduling, reminders and other chats for this tenant and re
   const id=await start('test-stop','stop-key');
   await message(id,'morning');
   assert.equal((await message(id,'STOP')).messages.length,1);
-  const count=view(id).messages.length;
+  const count=(await view(id)).messages.length;
   for(const input of ['confirm','STOP','hello'])assert.deepEqual((await message(id,input)).messages,[]);
-  assert.equal(deliverReminder(id),false);assert.equal(view(id).messages.length,count);
+  assert.equal(await deliverReminder(id),false);assert.equal((await view(id)).messages.length,count);
   const second=await start('test-stop-2','stop-key');
-  assert.equal(view(second).state,'opted_out');assert.equal(view(second).messages.length,0);
+  assert.equal((await view(second)).state,'opted_out');assert.equal((await view(second)).messages.length,0);
   assert.equal(writes.length,1);assert.ok(writes[0].endsWith('/opt-out'));
  }finally{globalThis.fetch=original}
 });
@@ -71,11 +71,11 @@ test('prepaid requires confirmation and retries a lost payment-mode response wit
  };
  try{
   const id=await start('cod','prepaid-test');
-  await message(id,'Yes');assert.equal(view(id).state,'prepaid_review');
+  await message(id,'Yes');assert.equal((await view(id)).state,'prepaid_review');
   await message(id,'Keep COD');await message(id,'confirm');assert.equal(keys.length,0);
   await message(id,'Send me a UPI link, I will pay now');assert.equal(keys.length,0);
   await message(id,'Yes, correct');await message(id,'Confirm prepaid');
-  assert.equal(view(id).state,'prepaid_done');assert.equal(keys.length,2);
+  assert.equal((await view(id)).state,'prepaid_done');assert.equal(keys.length,2);
   assert.ok(keys[0]);assert.equal(keys[0],keys[1]);
  }finally{globalThis.fetch=original}
 });

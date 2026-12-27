@@ -1,0 +1,8 @@
+.env*
+.data/
+.private-backup/
+*.sqlite*
+*.key
+*.pem
+node_modules/
+.next/

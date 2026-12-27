@@ -28,3 +28,9 @@ For the English refusal flow, configure RETURN_AWB with an open CUSTOMER_REFUSED
 Open /?flow=prepaid with PREPAID_AWB set to an open COD_NOT_READY shipment. Pay online presents the proposed switch; Keep COD withdraws it. Confirm prepaid submits the payment-mode change with a stable idempotency key. The transport system owns link delivery. This app verifies payment mode, not settlement.
 
 In the sandbox, a successful link dispatch produces payment_mode PREPAID_PENDING and a PAYMENT_LINK_SENT timeline event. The chat verifies that event before reporting that the link was sent.
+
+### Vercel and Turso
+
+Create an empty Turso database on the free plan. Store TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in a private .env.turso file. APP_DATA_KEY must be the base64 encoding of the original snapshot's local.key. Stop local writes before taking the final SQLite backup. Run `node --env-file=.env.turso scripts/import-turso.mts .private-backup/SNAPSHOT/rescue.sqlite` and confirm every table verifies. Import before pointing an app at the new database. The importer refuses a populated destination.
+
+Import the repository in a Vercel Hobby project using the Next.js preset and a Node version supporting node:sqlite (tested locally with Node 25; the Dockerfile uses Node 24). Set the three Turso/app-key variables in Production, plus the TMS sandbox key, demo AWBs and ENABLE_EVAL. Keep server secrets out of public variables and Git. After deploying, verify an imported chat can be reopened, then redeploy and check that it persists. Keep the local snapshot until the hosted checks pass.
