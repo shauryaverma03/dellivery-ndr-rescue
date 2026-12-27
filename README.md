@@ -1,4 +1,26 @@
 # Dellivery NDR Rescue
+
+[Live demo](https://dellivery-ndr-rescue-tawny.vercel.app) · [Architecture](ARCHITECTURE.md) · [Discovery](docs/discovery.md)
+
+![Dellivery NDR Rescue homepage](docs/images/home.png)
+
+```mermaid
+flowchart LR
+    A[Customer chat or evaluator] --> B[Next.js on Vercel]
+    B --> C[Multilingual workflow]
+    C --> D[(Turso state)]
+    C --> E[TMS sandbox]
+```
+
+Demo access requires no login. Select a shipment flow from the homepage. Hosted chat requires the server-side TMS sandbox configuration.
+
+**Feature status:** Reschedule, address and pincode verification, return, prepaid link and STOP are implemented. Pilot replay covers 147 multilingual conversations against simulated TMS. Automated intake, reminder scheduling, ops takeover and dashboard metrics are pending.
+
+**AI usage log:** Codex assisted with implementation, debugging, tests, deployment preparation and documentation. The chatbot uses local language rules at runtime. No customer data is sent to an LLM by the app.
+
+**Evaluation routes:** With `ENABLE_EVAL=true`, POST `/api/eval/conversations` with `awb` and `tms_api_key`, then POST `/api/eval/conversations/{id}/messages` with `text`.
+
+
 A local English chat for scheduling another delivery attempt. Built with Next.js App Router, TypeScript and Node's SQLite driver. Tested on Node 25.6.1.
 
 ## Run
